@@ -1,0 +1,389 @@
+//! The typestate pipeline: `VariantRecord<State>` and its consuming transitions.
+//!
+//! A single variant moves through four states in a fixed order:
+//!
+//! ```text
+//! Raw --into_normalized--> Normalized --into_mapped--> Mapped --into_audited--> Audited
+//! ```
+//!
+//! Each state is a distinct marker *type* carrying that stage's outputs, and the
+//! transition functions live on the concrete state (`into_normalized` only
+//! exists on `VariantRecord<Raw>`, and so on). That gives two compile-time
+//! guarantees the architecture doc asks for:
+//!
+//! * **No stage can be skipped.** There is no `into_mapped` on `Raw`, so you
+//!   cannot lift a record that was never normalized. The only public entry point
+//!   is [`VariantRecord::new_raw`]; every other state is reachable *only* by
+//!   walking the transitions in order.
+//! * **A record cannot be used in the wrong stage.** Because each transition
+//!   *consumes* `self` (takes `self` by value, not `&mut self`), the pre-state
+//!   value is moved out and gone. You physically cannot hold a
+//!   `VariantRecord<Raw>` and its `Normalized` successor at the same time, so a
+//!   stale pre-normalization record can never leak into liftover. This is why
+//!   the transitions consume rather than borrow.
+
+use crate::byte_span::Bytes;
+use crate::reason::ReasonCode;
+
+/// Sealing prevents any type outside this crate from implementing [`State`], so
+/// the set of pipeline states is closed and exhaustive.
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Marker trait for the four pipeline states. Sealed — not implementable
+/// downstream.
+pub trait State: sealed::Sealed {}
+
+/// DNA strand for a mapped coordinate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Strand {
+    /// Chain maps this region to the same orientation (`qStrand == '+'`).
+    Forward,
+    /// Chain maps to the opposite orientation (`qStrand == '-'`); alleles must be
+    /// reverse-complemented by the auditor.
+    Reverse,
+}
+
+/// **State 1.** A freshly parsed, bi-allelic record straight from the VCF. Its
+/// allele bytes still point into the shared input buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Raw {
+    // Zero-sized-ish: Raw carries no extra computed data. Kept as a struct (not a
+    // unit) so future raw-only metadata has a home without an API break.
+    _private: (),
+}
+impl sealed::Sealed for Raw {}
+impl State for Raw {}
+
+/// **State 2.** Output of `normalizer.rs`: the record has been decomposed to
+/// bi-allelic and its indels left-aligned / maximally extended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Normalized {
+    /// Net leftward shift (in bases) applied during left-alignment. `0` for
+    /// already-canonical or non-indel records.
+    pub alignment_shift: i64,
+    /// Whether this record came from splitting a multi-allelic site.
+    pub is_decomposed: bool,
+}
+impl sealed::Sealed for Normalized {}
+impl State for Normalized {}
+
+/// **State 3.** Output of `liftover.rs`: source coordinates projected through the
+/// chain file onto the target assembly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mapped {
+    /// Target-assembly contig name (from the chain's query sequence). Owned
+    /// because it originates in the chain file, not the input VCF buffer.
+    pub target_chrom: String,
+    /// 1-based target position (VCF convention).
+    pub target_pos: u64,
+    /// Orientation of the mapping.
+    pub strand: Strand,
+    /// `true` if the source interval spanned more than one chain block. The
+    /// liftover stage surfaces this without resolving it; the auditor decides
+    /// realign-vs-reject (`IndelStraddlesMultipleIntervals`).
+    pub spanned_multiple_blocks: bool,
+}
+impl sealed::Sealed for Mapped {}
+impl State for Mapped {}
+
+/// **State 4.** Output of `auditor.rs`: the mapped coordinate has been
+/// cross-checked against the target FASTA and any REF/ALT swap, strand
+/// inversion, or anchor realignment applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Audited {
+    /// Non-fatal rewrites/flags applied while auditing (e.g. [`ReasonCode::SwappedAlleles`],
+    /// [`ReasonCode::ReverseComplementedAlleles`], [`ReasonCode::RealignedAnchor`]).
+    /// Empty means a clean, unmodified lift.
+    pub flags: Vec<ReasonCode>,
+    /// `Some(code)` if the variant was rejected: it must go to the rejected
+    /// report, never the lifted output. `None` means it is safe to emit.
+    pub rejected: Option<ReasonCode>,
+}
+impl sealed::Sealed for Audited {}
+impl State for Audited {}
+
+impl Audited {
+    /// Whether this record should be written to the lifted output (`true`) rather
+    /// than the rejected report (`false`).
+    #[must_use]
+    pub fn is_lifted(&self) -> bool {
+        self.rejected.is_none()
+    }
+}
+
+/// A single bi-allelic variant, parameterized by pipeline [`State`].
+///
+/// The common fields (coordinates, alleles, INFO/FORMAT payload) are shared by
+/// every state; the `state` field holds the stage-specific outputs. Fields are
+/// private so the only way to obtain a non-`Raw` record is through the
+/// transitions — that is what makes "no stage skipped" a type-level fact rather
+/// than a convention.
+///
+/// `Eq` is intentionally not derived: `qual: Option<f64>` is not `Eq`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariantRecord<S: State> {
+    chrom: Bytes,
+    pos: u64,
+    id: Bytes,
+    ref_allele: Bytes,
+    alt_allele: Bytes,
+    qual: Option<f64>,
+    info: Bytes,
+    format: Bytes,
+    samples: Bytes,
+    state: S,
+}
+
+impl VariantRecord<Raw> {
+    /// The single public entry point into the pipeline: build a `Raw` record
+    /// from already-decomposed, bi-allelic parsed fields.
+    ///
+    /// Every downstream state is reachable only by transitioning from here, so
+    /// this constructor is the one place record construction is allowed.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new_raw(
+        chrom: Bytes,
+        pos: u64,
+        id: Bytes,
+        ref_allele: Bytes,
+        alt_allele: Bytes,
+        qual: Option<f64>,
+        info: Bytes,
+        format: Bytes,
+        samples: Bytes,
+    ) -> Self {
+        Self {
+            chrom,
+            pos,
+            id,
+            ref_allele,
+            alt_allele,
+            qual,
+            info,
+            format,
+            samples,
+            state: Raw { _private: () },
+        }
+    }
+
+    /// **Transition Raw → Normalized.** Consumes the raw record.
+    ///
+    /// Takes `self` by value: after normalization the pre-normalization record
+    /// is meaningless (its alleles may have been trimmed/shifted), so moving it
+    /// out guarantees no caller keeps using it. In Phase 3 this method computes
+    /// `alignment_shift`/`is_decomposed` itself; the scaffold accepts them so the
+    /// type machinery is exercised end-to-end now.
+    #[must_use]
+    pub fn into_normalized(
+        self,
+        alignment_shift: i64,
+        is_decomposed: bool,
+    ) -> VariantRecord<Normalized> {
+        self.with_state(Normalized {
+            alignment_shift,
+            is_decomposed,
+        })
+    }
+}
+
+impl VariantRecord<Normalized> {
+    /// **Transition Normalized → Mapped.** Consumes the normalized record.
+    ///
+    /// Consuming `self` enforces the pipeline order: liftover can only be applied
+    /// to a `Normalized` value, and once mapped the un-lifted record is gone, so
+    /// nothing downstream can accidentally re-lift stale source coordinates.
+    #[must_use]
+    pub fn into_mapped(self, mapped: Mapped) -> VariantRecord<Mapped> {
+        self.with_state(mapped)
+    }
+
+    /// The stage-specific normalization outputs.
+    #[must_use]
+    pub fn normalization(&self) -> &Normalized {
+        &self.state
+    }
+}
+
+impl VariantRecord<Mapped> {
+    /// **Transition Mapped → Audited.** Consumes the mapped record.
+    ///
+    /// The auditor may rewrite alleles (swap / reverse-complement) or reject the
+    /// record; taking `self` by value means the un-audited `Mapped` value cannot
+    /// be emitted by mistake — only an `Audited` record can reach the writer.
+    #[must_use]
+    pub fn into_audited(self, audited: Audited) -> VariantRecord<Audited> {
+        self.with_state(audited)
+    }
+
+    /// The stage-specific mapping outputs.
+    #[must_use]
+    pub fn mapping(&self) -> &Mapped {
+        &self.state
+    }
+}
+
+impl VariantRecord<Audited> {
+    /// The stage-specific audit outputs.
+    #[must_use]
+    pub fn audit(&self) -> &Audited {
+        &self.state
+    }
+}
+
+impl<S: State> VariantRecord<S> {
+    /// Private state swap used by the transitions. Kept crate-private so it can
+    /// never be used to jump states out of order from outside the transition
+    /// methods — that is the whole point of the typestate.
+    fn with_state<T: State>(self, state: T) -> VariantRecord<T> {
+        VariantRecord {
+            chrom: self.chrom,
+            pos: self.pos,
+            id: self.id,
+            ref_allele: self.ref_allele,
+            alt_allele: self.alt_allele,
+            qual: self.qual,
+            info: self.info,
+            format: self.format,
+            samples: self.samples,
+            state,
+        }
+    }
+
+    // --- Common accessors (available in every state) ---
+
+    /// Source contig field.
+    #[must_use]
+    pub fn chrom(&self) -> &Bytes {
+        &self.chrom
+    }
+
+    /// 1-based source position (VCF `POS`).
+    #[must_use]
+    pub fn pos(&self) -> u64 {
+        self.pos
+    }
+
+    /// `ID` field.
+    #[must_use]
+    pub fn id(&self) -> &Bytes {
+        &self.id
+    }
+
+    /// `REF` allele (may be owned after a rewrite).
+    #[must_use]
+    pub fn ref_allele(&self) -> &Bytes {
+        &self.ref_allele
+    }
+
+    /// `ALT` allele (single, post-decomposition; may be owned after a rewrite).
+    #[must_use]
+    pub fn alt_allele(&self) -> &Bytes {
+        &self.alt_allele
+    }
+
+    /// `QUAL`, if present.
+    #[must_use]
+    pub fn qual(&self) -> Option<f64> {
+        self.qual
+    }
+
+    /// Raw `INFO` field bytes.
+    #[must_use]
+    pub fn info(&self) -> &Bytes {
+        &self.info
+    }
+
+    /// Raw `FORMAT` field bytes.
+    #[must_use]
+    pub fn format(&self) -> &Bytes {
+        &self.format
+    }
+
+    /// Raw per-sample columns.
+    #[must_use]
+    pub fn samples(&self) -> &Bytes {
+        &self.samples
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::byte_span::ByteSpan;
+
+    // Backing input buffer shared by the tests: "chr21\t1000\t.\tG\tA"
+    const BUF: &[u8] = b"chr21\t1000\t.\tG\tA";
+
+    fn raw_snv() -> VariantRecord<Raw> {
+        VariantRecord::new_raw(
+            ByteSpan::new(0, 5).into(), // chr21
+            1000,
+            Bytes::owned(&b"."[..]),
+            ByteSpan::new(13, 14).into(), // G
+            ByteSpan::new(15, 16).into(), // A
+            None,
+            Bytes::owned(&b"."[..]),
+            Bytes::owned(&b"GT"[..]),
+            Bytes::owned(&b"0/1"[..]),
+        )
+    }
+
+    #[test]
+    fn raw_span_alleles_are_zero_copy_into_the_buffer() {
+        let raw = raw_snv();
+        assert_eq!(raw.chrom().resolve(BUF), b"chr21");
+        assert_eq!(raw.ref_allele().resolve(BUF), b"G");
+        assert_eq!(raw.alt_allele().resolve(BUF), b"A");
+    }
+
+    #[test]
+    fn full_pipeline_walk_preserves_common_fields() {
+        let raw = raw_snv();
+        assert_eq!(raw.pos(), 1000);
+
+        let normalized = raw.into_normalized(0, false);
+        assert_eq!(normalized.normalization().alignment_shift, 0);
+        assert!(!normalized.normalization().is_decomposed);
+        assert_eq!(normalized.pos(), 1000); // common field carried through
+
+        let mapped = normalized.into_mapped(Mapped {
+            target_chrom: "chr21".to_string(),
+            target_pos: 1042,
+            strand: Strand::Forward,
+            spanned_multiple_blocks: false,
+        });
+        assert_eq!(mapped.mapping().target_pos, 1042);
+        assert_eq!(mapped.pos(), 1000); // source pos still available
+
+        let audited = mapped.into_audited(Audited {
+            flags: vec![],
+            rejected: None,
+        });
+        assert!(audited.audit().is_lifted());
+        assert_eq!(audited.pos(), 1000);
+    }
+
+    #[test]
+    fn rejected_record_is_not_lifted() {
+        let audited = raw_snv()
+            .into_normalized(0, false)
+            .into_mapped(Mapped {
+                target_chrom: "chr21".to_string(),
+                target_pos: 1042,
+                strand: Strand::Forward,
+                spanned_multiple_blocks: false,
+            })
+            .into_audited(Audited {
+                flags: vec![],
+                rejected: Some(ReasonCode::MismatchedRefAllele),
+            });
+        assert!(!audited.audit().is_lifted());
+        assert_eq!(
+            audited.audit().rejected,
+            Some(ReasonCode::MismatchedRefAllele)
+        );
+    }
+}

@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+Cargo.lock
+# large genomic fixtures are downloaded, not committed
+/fixtures/*.fa
+/fixtures/*.fa.gz
+/fixtures/*.fai
+/fixtures/*.chain
+/fixtures/*.chain.gz

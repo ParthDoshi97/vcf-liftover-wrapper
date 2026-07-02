@@ -1,0 +1,17 @@
+[package]
+name = "vcf-liftover-wrapper"
+description = "High-throughput clinical VCF coordinate liftover CLI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "vcf-liftover-wrapper"
+path = "src/main.rs"
+
+[dependencies]
+vlw-core = { path = "../vlw-core" }
+anyhow = { workspace = true }
+clap = { workspace = true }
+# crossbeam-channel / memmap2 / noodles are wired in Phase 5 (streaming pipeline).

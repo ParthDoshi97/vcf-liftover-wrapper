@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vlw-core",
+    "crates/vcf-liftover-wrapper",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.93"
+
+# Shared dependency versions are pinned here so the binary and library stay in
+# lockstep. Genomics-specific dependencies (noodles-*, chainfile, coitrees) are
+# intentionally NOT listed yet: they are unavailable in the current offline
+# environment and land in Phase 2 once the registry is reachable. See
+# BLOCKERS.md for the status of the mandated crates.
+[workspace.dependencies]
+thiserror = "1.0"
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+crossbeam-channel = "0.5"
+memmap2 = "0.9"

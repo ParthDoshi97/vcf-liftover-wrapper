@@ -1,0 +1,17 @@
+[package]
+name = "vlw-core"
+description = "Core liftover engine: typestate pipeline, coordinate math, normalizer, auditor."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# NOTE (Phase 1, offline): the only external dependency the core *type layer*
+# needs is `thiserror` (cached locally). The genomics crates required by later
+# phases (chainfile, coitrees, noodles-vcf/fasta/bgzf/tabix) are added in
+# Phase 2 when the registry is reachable — see the workspace BLOCKERS.md.
+[dependencies]
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# proptest / criterion are declared in later phases once fetchable.
