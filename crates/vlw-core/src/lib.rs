@@ -23,10 +23,14 @@
 
 pub mod byte_span;
 pub mod liftover;
+pub mod normalizer;
 pub mod reason;
 pub mod typestate;
 
 pub use byte_span::{ByteSpan, Bytes};
 pub use liftover::{ChainMachine, LiftError, LiftResult, TargetInterval};
+pub use normalizer::{
+    decompose, left_align, Alignment, Decomposed, ReferenceSequence, SliceReference,
+};
 pub use reason::ReasonCode;
 pub use typestate::{Audited, Mapped, Normalized, Raw, State, Strand, VariantRecord};
