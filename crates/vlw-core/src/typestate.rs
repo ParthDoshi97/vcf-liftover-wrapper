@@ -169,23 +169,44 @@ impl VariantRecord<Raw> {
         }
     }
 
-    /// **Transition Raw → Normalized.** Consumes the raw record.
+    /// **Transition Raw → Normalized.** Consumes the raw record, left-aligning
+    /// and minimally representing the (already bi-allelic) locus against the
+    /// source `reference`.
     ///
-    /// Takes `self` by value: after normalization the pre-normalization record
-    /// is meaningless (its alleles may have been trimmed/shifted), so moving it
-    /// out guarantees no caller keeps using it. In Phase 3 this method computes
-    /// `alignment_shift`/`is_decomposed` itself; the scaffold accepts them so the
-    /// type machinery is exercised end-to-end now.
+    /// Takes `self` by value: normalization rewrites `POS`, `REF`, and `ALT`, so
+    /// the pre-normalization record is meaningless and moving it out guarantees
+    /// no caller keeps using it. `buffer` is the shared input buffer the record's
+    /// span fields resolve against; `is_decomposed` is supplied by the
+    /// [`decompose`](crate::normalizer::decompose) step that produced this record
+    /// (it cannot be derived from a single bi-allelic record).
+    ///
+    /// The rewritten alleles become owned bytes ([`Bytes::Owned`]), and the
+    /// computed [`Alignment::shift`](crate::normalizer::Alignment::shift) is
+    /// recorded as `alignment_shift`.
     #[must_use]
     pub fn into_normalized(
         self,
-        alignment_shift: i64,
+        buffer: &[u8],
+        reference: &impl crate::normalizer::ReferenceSequence,
         is_decomposed: bool,
     ) -> VariantRecord<Normalized> {
-        self.with_state(Normalized {
-            alignment_shift,
+        let contig = self.chrom.resolve(buffer).to_vec();
+        let ref_allele = self.ref_allele.resolve(buffer).to_vec();
+        let alt_allele = self.alt_allele.resolve(buffer).to_vec();
+        // VCF POS is 1-based inclusive; the aligner works in 0-based coordinates.
+        let pos0 = self.pos.saturating_sub(1);
+
+        let aligned =
+            crate::normalizer::left_align(reference, &contig, pos0, &ref_allele, &alt_allele);
+
+        let mut record = self.with_state(Normalized {
+            alignment_shift: aligned.shift,
             is_decomposed,
-        })
+        });
+        record.pos = aligned.pos + 1; // back to 1-based POS
+        record.ref_allele = Bytes::owned(aligned.ref_allele);
+        record.alt_allele = Bytes::owned(aligned.alt_allele);
+        record
     }
 }
 
@@ -313,6 +334,7 @@ impl<S: State> VariantRecord<S> {
 mod tests {
     use super::*;
     use crate::byte_span::ByteSpan;
+    use crate::normalizer::SliceReference;
 
     // Backing input buffer shared by the tests: "chr21\t1000\t.\tG\tA"
     const BUF: &[u8] = b"chr21\t1000\t.\tG\tA";
@@ -344,10 +366,18 @@ mod tests {
         let raw = raw_snv();
         assert_eq!(raw.pos(), 1000);
 
-        let normalized = raw.into_normalized(0, false);
+        // A pure SNV (G→A): left-alignment is a no-op (last bases differ), so the
+        // reference sequence is never consulted.
+        let reference = SliceReference {
+            contig: b"chr21",
+            sequence: b"",
+        };
+        let normalized = raw.into_normalized(BUF, &reference, false);
         assert_eq!(normalized.normalization().alignment_shift, 0);
         assert!(!normalized.normalization().is_decomposed);
         assert_eq!(normalized.pos(), 1000); // common field carried through
+        assert_eq!(normalized.ref_allele().resolve(&[]), b"G"); // now owned
+        assert_eq!(normalized.alt_allele().resolve(&[]), b"A");
 
         let mapped = normalized.into_mapped(Mapped {
             target_chrom: "chr21".to_string(),
@@ -368,8 +398,12 @@ mod tests {
 
     #[test]
     fn rejected_record_is_not_lifted() {
+        let reference = SliceReference {
+            contig: b"chr21",
+            sequence: b"",
+        };
         let audited = raw_snv()
-            .into_normalized(0, false)
+            .into_normalized(BUF, &reference, false)
             .into_mapped(Mapped {
                 target_chrom: "chr21".to_string(),
                 target_pos: 1042,
