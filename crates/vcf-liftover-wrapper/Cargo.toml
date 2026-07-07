@@ -14,4 +14,12 @@ path = "src/main.rs"
 vlw-core = { path = "../vlw-core" }
 anyhow = { workspace = true }
 clap = { workspace = true }
-# crossbeam-channel / memmap2 / noodles are wired in Phase 5 (streaming pipeline).
+crossbeam-channel = { workspace = true }
+memmap2 = { workspace = true }
+# noodles-fasta for reference reading; flate2 for gzip/bgzf input decompression
+# (MultiGzDecoder reads both standard gzip and concatenated bgzf blocks).
+noodles-fasta = "0.53"
+flate2 = "1"
+
+[dev-dependencies]
+tempfile = "3"

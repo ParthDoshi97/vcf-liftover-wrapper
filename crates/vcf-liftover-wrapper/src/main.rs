@@ -1,12 +1,8 @@
-//! `vcf-liftover-wrapper` CLI entry point.
-//!
-//! Phase 1 scaffold: the argument surface from Phase 5 is declared here so the
-//! CLI shape is fixed early, but the streaming pipeline (mmap → normalizer →
-//! liftover → auditor → writer) is not wired yet. Running the binary today
-//! prints the resolved configuration and exits, making clear the engine is not
-//! implemented rather than silently doing nothing.
+//! `vcf-liftover-wrapper` CLI entry point (thin wrapper over the library crate).
 
 use clap::Parser;
+use vcf_liftover_wrapper::pipeline::{self, RunConfig};
+use vlw_core::AuditConfig;
 
 /// High-throughput clinical VCF coordinate liftover (GRCh37 ⇄ GRCh38 via UCSC
 /// chain files).
@@ -25,20 +21,20 @@ struct Cli {
     #[arg(long)]
     output: std::path::PathBuf,
 
-    /// Target-assembly FASTA (indexed, `.fai`) for the audit cross-check.
+    /// Target-assembly FASTA for the audit cross-check.
     #[arg(long)]
     target_fasta: std::path::PathBuf,
 
-    /// Optional source-assembly FASTA for pre-lift sanity checks.
+    /// Optional source-assembly FASTA (enables full indel left-alignment).
     #[arg(long)]
     source_fasta: Option<std::path::PathBuf>,
 
-    /// Rejected-variants report (VCF or TSV) — every non-lifted record with its
-    /// reason code, so nothing is silently lost.
+    /// Rejected-variants report (TSV) — every non-lifted record with its reason
+    /// code, so nothing is silently lost.
     #[arg(long)]
     report: Option<std::path::PathBuf>,
 
-    /// Worker thread count (default: detected CPU count in Phase 5).
+    /// Worker thread count (default: detected parallelism).
     #[arg(long)]
     threads: Option<usize>,
 
@@ -62,11 +58,35 @@ struct Cli {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    // Phase 1: the engine is not wired yet. Be explicit about it — do not exit 0
-    // pretending work was done.
-    eprintln!("vcf-liftover-wrapper: configuration parsed:\n{cli:#?}");
-    anyhow::bail!(
-        "liftover engine not yet implemented (Phase 1 scaffold only); \
-         pipeline lands in Phase 5 once mandated crates are available"
+
+    let threads = cli
+        .threads
+        .or_else(|| std::thread::available_parallelism().ok().map(Into::into))
+        .unwrap_or(1);
+
+    let audit = AuditConfig {
+        swap_enabled: !cli.no_swap,
+        realign_window: cli.realign_window as u64,
+        ..AuditConfig::default()
+    };
+
+    let cfg = RunConfig {
+        chain: cli.chain,
+        input: cli.input,
+        output: cli.output,
+        target_fasta: cli.target_fasta,
+        source_fasta: cli.source_fasta,
+        report: cli.report,
+        threads,
+        batch_size: cli.batch_size,
+        channel_capacity: cli.channel_capacity,
+        audit,
+    };
+
+    let stats = pipeline::run(cfg)?;
+    eprintln!(
+        "vcf-liftover-wrapper: {} lifted, {} rejected",
+        stats.lifted, stats.rejected
     );
+    Ok(())
 }

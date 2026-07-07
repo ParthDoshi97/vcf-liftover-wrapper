@@ -3,13 +3,11 @@
 High-throughput clinical VCF coordinate liftover engine (GRCh37 ⇄ GRCh38 via
 UCSC chain files), in Rust.
 
-## Status: Phase 1 complete (typestate scaffold)
+## Status: Phases 1–5 complete (end-to-end pipeline working)
 
-Phases 2–6 are **not started** — blocked by the offline environment (no registry
-access; the mandated `chainfile` / `coitrees` / `noodles-*` / `proptest` crates
-are not cached). See [BLOCKERS.md](BLOCKERS.md) for details and unblock options.
-
-Everything below the scaffold line is designed but not yet implemented.
+The full parse → decompose → normalize → lift → audit → write pipeline runs and
+is covered by an end-to-end integration test. Phase 6 (the BCFtools/liftover
+validation harness) is the remaining work.
 
 ## Workspace layout
 
@@ -20,42 +18,47 @@ crates/
     src/byte_span.rs   ✅ ByteSpan + Bytes (zero-copy field model)
     src/reason.rs      ✅ ReasonCode taxonomy (Picard-mirrored)
     src/typestate.rs   ✅ VariantRecord<State> + consuming transitions
+    src/normalizer.rs  ✅ decomposition + indel left-alignment (Tan 2015)
+    src/liftover.rs    ✅ chain projection via chainfile + coitrees
+    src/auditor.rs     ✅ FASTA cross-check, swap/strand/NW-realign, STR
     src/lib.rs         ✅ crate root / re-exports
-    src/normalizer.rs  ⛔ Phase 3 (decomposition + left-alignment)
-    src/liftover.rs    ⛔ Phase 2 (chain projection; needs chainfile/coitrees)
-    src/auditor.rs     ⛔ Phase 4 (FASTA cross-check; needs noodles-fasta)
   vcf-liftover-wrapper/            # binary — CLI + streaming pipeline
-    src/main.rs        ✅ clap arg surface (Phase 5 flags declared)
-                       ⛔ Phase 5 pipeline (mmap → workers → writer) not wired
+    src/parser.rs      ✅ zero-copy mmap/gzip input + VCF line splitting
+    src/reference.rs   ✅ in-memory FASTA reference (noodles-fasta)
+    src/pipeline.rs    ✅ parser → worker pool → order-preserving writer
+    src/lib.rs         ✅ library surface (testable pipeline)
+    src/main.rs        ✅ clap CLI over pipeline::run
 ```
 
-## What Phase 1 delivers (verified green offline)
+## What's delivered (verified green)
 
-- `cargo build`, `cargo test` (**9 passing**), `cargo clippy -- -D warnings`,
-  and `cargo fmt --check` all clean.
+- `cargo test` (**56 tests** incl. proptests + an e2e integration test),
+  `cargo clippy --all-targets -- -D warnings`, and `cargo fmt --check` all clean.
 - **`ByteSpan` / `Bytes`** — zero-copy offsets into the shared mmap buffer, with
-  an owned escape hatch for the allele rewrites the normalizer/auditor need.
-- **Typestate pipeline** — `Raw → Normalized → Mapped → Audited` as four sealed
-  marker types. Transitions (`into_normalized`/`into_mapped`/`into_audited`)
-  **consume `self`**, and record fields are private with `new_raw` as the only
-  public constructor, so "no stage may be skipped" and "no stale-state reuse"
-  are compile-time guarantees, not runtime checks.
-- **`ReasonCode`** — machine-readable rejection/rewrite taxonomy mirroring
-  Picard FILTER values, partitioned into rejections vs. emitted-with-flag.
+  an owned escape hatch for allele rewrites.
+- **Typestate pipeline** — `Raw → Normalized → Mapped → Audited` as sealed marker
+  types with self-consuming transitions; "no stage skipped" is a compile-time
+  guarantee.
+- **`normalizer`** — multi-allelic decomposition + Tan/Abecasis/Kang 2015
+  left-alignment.
+- **`liftover`** — `chainfile`-backed projection; MultiBlock / NoChain surfaced,
+  not merged.
+- **`auditor`** — target FASTA cross-check; REF/ALT swap (SNV **and** indel) with
+  INFO reversal + genotype repair; strand inversion; Needleman-Wunsch chain-gap
+  realignment; STR-ambiguity detection; every reject carries a `ReasonCode`.
+- **Streaming pipeline** — mmap/gzip input, hand-rolled zero-copy VCF splitting,
+  a worker pool over bounded `crossbeam-channel`s with backpressure, and a writer
+  that restores input order and emits a rejected-variants report.
 - CI workflow (`.github/workflows/ci.yml`) running fmt/clippy/test.
 
-## Remaining work (per the build prompt)
+## Remaining work
 
-| Phase | Module            | Key dependency        |
-|-------|-------------------|-----------------------|
-| 2     | `liftover.rs`     | `chainfile`, `coitrees` |
-| 3     | `normalizer.rs`   | (pure Rust)           |
-| 4     | `auditor.rs`      | `noodles-fasta`       |
-| 5     | pipeline + CLI    | `crossbeam-channel` (cached), `memmap2` (cached), `noodles-vcf/bgzf/tabix` |
-| 6     | validation harness| bcftools +liftover; 1000G data |
+| Phase | Deliverable        | Notes |
+|-------|--------------------|-------|
+| 6     | validation harness | Diff against `bcftools +liftover` on 1000G data; sources in [BLOCKERS.md](BLOCKERS.md). |
 
-Test fixtures and the crates must be sourced (not fabricated) — URLs are in
-[BLOCKERS.md](BLOCKERS.md).
+Real chain/FASTA fixtures for whole-assembly runs must be sourced (not
+fabricated) — URLs are in [BLOCKERS.md](BLOCKERS.md).
 
 ## Build
 
