@@ -7,3 +7,11 @@ Cargo.lock
 /fixtures/*.fai
 /fixtures/*.chain
 /fixtures/*.chain.gz
+
+# python
+__pycache__/
+*.pyc
+
+# validation harness artifacts
+/scripts/data/
+/scripts/work/

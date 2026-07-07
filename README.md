@@ -3,11 +3,14 @@
 High-throughput clinical VCF coordinate liftover engine (GRCh37 ⇄ GRCh38 via
 UCSC chain files), in Rust.
 
-## Status: Phases 1–5 complete (end-to-end pipeline working)
+## Status: Phases 1–6 complete
 
 The full parse → decompose → normalize → lift → audit → write pipeline runs and
-is covered by an end-to-end integration test. Phase 6 (the BCFtools/liftover
-validation harness) is the remaining work.
+is covered by an end-to-end integration test. The Phase 6 validation harness
+(`scripts/`) is in place; its diff/gate logic is self-tested, but the real
+accuracy comparison against `bcftools +liftover` must be **run by you** on a
+machine with bcftools + downloaded data — the harness fabricates no numbers.
+See [scripts/README.md](scripts/README.md).
 
 ## Workspace layout
 
@@ -51,14 +54,19 @@ crates/
   that restores input order and emits a rejected-variants report.
 - CI workflow (`.github/workflows/ci.yml`) running fmt/clippy/test.
 
-## Remaining work
+## Running the accuracy validation
 
-| Phase | Deliverable        | Notes |
-|-------|--------------------|-------|
-| 6     | validation harness | Diff against `bcftools +liftover` on 1000G data; sources in [BLOCKERS.md](BLOCKERS.md). |
+The harness under `scripts/` diffs our drops against `bcftools +liftover` and
+enforces the acceptance gate (our indel drop rate must not exceed bcftools's):
 
-Real chain/FASTA fixtures for whole-assembly runs must be sourced (not
-fabricated) — URLs are in [BLOCKERS.md](BLOCKERS.md).
+```sh
+python scripts/test_compare_liftover.py   # verify the diff logic (synthetic)
+scripts/fetch_data.sh                      # download real fixtures (large)
+scripts/run_validation.sh                  # run both tools + gate (needs bcftools)
+```
+
+Real chain/FASTA/1000G fixtures must be sourced (not fabricated) — URLs are in
+[scripts/fetch_data.sh](scripts/fetch_data.sh) and [BLOCKERS.md](BLOCKERS.md).
 
 ## Build
 
