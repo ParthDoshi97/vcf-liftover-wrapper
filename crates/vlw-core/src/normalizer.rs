@@ -21,13 +21,24 @@
 use crate::byte_span::Bytes;
 use crate::typestate::{Raw, VariantRecord};
 
-/// Read-only access to a source-assembly reference base, used by
-/// [`left_align`] when it needs to borrow the base immediately 5' of a variant.
+/// Read-only access to a reference assembly (source *or* target). Used by
+/// [`left_align`] to borrow the base 5' of a variant, and by the auditor to
+/// cross-check mapped coordinates against the target FASTA.
 pub trait ReferenceSequence {
     /// Returns the base at 0-based `pos` on `contig`, or `None` if the position
     /// or contig is out of range. Bases are expected uppercase (`A/C/G/T/N`),
     /// matching how alleles are compared.
     fn base_at(&self, contig: &[u8], pos: u64) -> Option<u8>;
+
+    /// Fetches the half-open range `[start, end)` on `contig`, returning `None`
+    /// if any position is out of range (a partial fetch is never returned, so
+    /// callers can treat `None` as "off the end of the contig").
+    fn fetch(&self, contig: &[u8], start: u64, end: u64) -> Option<Vec<u8>> {
+        if end < start {
+            return None;
+        }
+        (start..end).map(|p| self.base_at(contig, p)).collect()
+    }
 }
 
 /// A `&[u8]` reference for a single contig, keyed by name — the minimal
