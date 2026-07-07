@@ -6,12 +6,25 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-# NOTE (Phase 1, offline): the only external dependency the core *type layer*
-# needs is `thiserror` (cached locally). The genomics crates required by later
-# phases (chainfile, coitrees, noodles-vcf/fasta/bgzf/tabix) are added in
-# Phase 2 when the registry is reachable — see the workspace BLOCKERS.md.
 [dependencies]
 thiserror = { workspace = true }
+# Phase 2: chain-file parsing/projection and the interval index. We do NOT
+# hand-roll either — chainfile owns the parsing + block/strand projection,
+# coitrees provides the static, SIMD-accelerated interval index.
+chainfile = "0.4"
+coitrees = "0.4"
+# omics provides the interbase coordinate types chainfile's API is expressed in.
+# Feature set MUST match chainfile's (coordinate + position-u64) so `Number` is
+# u64 and the coordinate types unify to one instantiation.
+omics = { version = "0.4", features = ["coordinate", "position-u64"] }
+# Transparent gzip for .chain.gz inputs (chainfile already pulls in flate2).
+flate2 = "1"
 
 [dev-dependencies]
-# proptest / criterion are declared in later phases once fetchable.
+proptest = "1"
+# criterion benchmark harness (Phase 2 throughput benchmark).
+criterion = "0.5"
+
+[[bench]]
+name = "lift_interval"
+harness = false
