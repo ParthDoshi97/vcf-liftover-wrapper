@@ -21,12 +21,14 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod auditor;
 pub mod byte_span;
 pub mod liftover;
 pub mod normalizer;
 pub mod reason;
 pub mod typestate;
 
+pub use auditor::{audit, reverse_complement, AuditConfig};
 pub use byte_span::{ByteSpan, Bytes};
 pub use liftover::{ChainMachine, LiftError, LiftResult, TargetInterval};
 pub use normalizer::{

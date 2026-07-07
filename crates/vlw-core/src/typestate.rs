@@ -69,21 +69,33 @@ pub struct Normalized {
 impl sealed::Sealed for Normalized {}
 impl State for Normalized {}
 
-/// **State 3.** Output of `liftover.rs`: source coordinates projected through the
-/// chain file onto the target assembly.
+/// **State 3.** Output of the liftover + placement-resolution stage: either a
+/// concrete target placement, or an explicit "could not place" outcome.
+///
+/// A rejected record still occupies this state (as [`Mapped::Unplaced`]) so it
+/// continues through the typestate to `Audited` and lands in the rejected
+/// report — nothing is dropped by skipping a stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mapped {
-    /// Target-assembly contig name (from the chain's query sequence). Owned
-    /// because it originates in the chain file, not the input VCF buffer.
-    pub target_chrom: String,
-    /// 1-based target position (VCF convention).
-    pub target_pos: u64,
-    /// Orientation of the mapping.
-    pub strand: Strand,
-    /// `true` if the source interval spanned more than one chain block. The
-    /// liftover stage surfaces this without resolving it; the auditor decides
-    /// realign-vs-reject (`IndelStraddlesMultipleIntervals`).
-    pub spanned_multiple_blocks: bool,
+pub enum Mapped {
+    /// A concrete target placement.
+    Placed {
+        /// Target-assembly contig name (from the chain's query sequence). Owned
+        /// because it originates in the chain file, not the input VCF buffer.
+        target_chrom: String,
+        /// 0-based target start of the REF interval (internal half-open convention).
+        target_pos: u64,
+        /// Orientation of the mapping.
+        strand: Strand,
+        /// `true` if this placement was recovered by Needleman-Wunsch anchor
+        /// realignment after a chain-gap failure (sets `RealignedAnchor`).
+        realigned: bool,
+    },
+    /// The record could not be placed; carries the reason (`NoTarget`,
+    /// `IndelStraddlesMultipleIntervals`, `CannotLiftOver`, …).
+    Unplaced {
+        /// Why placement failed.
+        reason: ReasonCode,
+    },
 }
 impl sealed::Sealed for Mapped {}
 impl State for Mapped {}
@@ -273,6 +285,29 @@ impl<S: State> VariantRecord<S> {
         }
     }
 
+    // --- Crate-internal setters (used by the auditor to rewrite a record onto
+    // its target coordinate/alleles). Kept crate-private so external code cannot
+    // mutate a record out from under the typestate guarantees.
+
+    pub(crate) fn set_chrom(&mut self, value: Bytes) {
+        self.chrom = value;
+    }
+    pub(crate) fn set_pos(&mut self, value: u64) {
+        self.pos = value;
+    }
+    pub(crate) fn set_ref_allele(&mut self, value: Bytes) {
+        self.ref_allele = value;
+    }
+    pub(crate) fn set_alt_allele(&mut self, value: Bytes) {
+        self.alt_allele = value;
+    }
+    pub(crate) fn set_info(&mut self, value: Bytes) {
+        self.info = value;
+    }
+    pub(crate) fn set_samples(&mut self, value: Bytes) {
+        self.samples = value;
+    }
+
     // --- Common accessors (available in every state) ---
 
     /// Source contig field.
@@ -379,13 +414,19 @@ mod tests {
         assert_eq!(normalized.ref_allele().resolve(&[]), b"G"); // now owned
         assert_eq!(normalized.alt_allele().resolve(&[]), b"A");
 
-        let mapped = normalized.into_mapped(Mapped {
+        let mapped = normalized.into_mapped(Mapped::Placed {
             target_chrom: "chr21".to_string(),
             target_pos: 1042,
             strand: Strand::Forward,
-            spanned_multiple_blocks: false,
+            realigned: false,
         });
-        assert_eq!(mapped.mapping().target_pos, 1042);
+        assert!(matches!(
+            mapped.mapping(),
+            Mapped::Placed {
+                target_pos: 1042,
+                ..
+            }
+        ));
         assert_eq!(mapped.pos(), 1000); // source pos still available
 
         let audited = mapped.into_audited(Audited {
@@ -404,11 +445,11 @@ mod tests {
         };
         let audited = raw_snv()
             .into_normalized(BUF, &reference, false)
-            .into_mapped(Mapped {
+            .into_mapped(Mapped::Placed {
                 target_chrom: "chr21".to_string(),
                 target_pos: 1042,
                 strand: Strand::Forward,
-                spanned_multiple_blocks: false,
+                realigned: false,
             })
             .into_audited(Audited {
                 flags: vec![],
