@@ -341,8 +341,16 @@ fn fetch_clamped(target: &impl ReferenceSequence, contig: &[u8], start: u64, end
 }
 
 /// Realigns a chain-gap indel by Needleman-Wunsch search in a bounded window,
-/// returning the corrected 0-based target start where the (strand-oriented) REF
-/// allele best and uniquely matches. `None` if no confident unique anchor.
+/// returning the corrected 0-based target start for the (strand-oriented) REF
+/// allele.
+///
+/// The chain has already pinned the *approximate* target anchor (`approx_pos`,
+/// the mapped start of the first segment), so global uniqueness is the wrong
+/// test: a short REF allele recurs many times within a ±window, which would make
+/// every small indel "ambiguous" and drop it. Instead we take the best-scoring
+/// exact match and, among equally-good candidates, the one **nearest the
+/// chain-predicted anchor** — the flanks that mapped tell us where the anchor
+/// should be. `None` only when no exact match exists in the window at all.
 fn realign_anchor(
     target: &impl ReferenceSequence,
     contig: &[u8],
@@ -360,23 +368,25 @@ fn realign_anchor(
     }
 
     let perfect = oriented_ref.len() as i32; // NW score of an exact match
-    let mut best_score = i32::MIN;
-    let mut best_offsets: Vec<usize> = Vec::new();
+    let expected = (approx_pos - start) as i64; // predicted anchor offset in window
+                                                // Maximize (score, then proximity to the predicted anchor).
+    let mut best: Option<(i32, u64, usize)> = None; // (score, distance, offset)
     for i in 0..=(tw.len() - oriented_ref.len()) {
         let score = nw_score(oriented_ref, &tw[i..i + oriented_ref.len()]);
-        if score > best_score {
-            best_score = score;
-            best_offsets.clear();
-            best_offsets.push(i);
-        } else if score == best_score {
-            best_offsets.push(i);
+        let dist = (i as i64 - expected).unsigned_abs();
+        let better = match best {
+            None => true,
+            Some((bs, bd, _)) => score > bs || (score == bs && dist < bd),
+        };
+        if better {
+            best = Some((score, dist, i));
         }
     }
-    // Require a unique, exact anchor to avoid guessing in a repeat.
-    if best_score == perfect && best_offsets.len() == 1 {
-        Some(start + best_offsets[0] as u64)
-    } else {
-        None
+    // Require the winner to be an exact anchor match (we never place an indel
+    // where the target reference differs); ties already broken by proximity.
+    match best {
+        Some((score, _, i)) if score == perfect => Some(start + i as u64),
+        _ => None,
     }
 }
 
@@ -739,6 +749,37 @@ mod tests {
         assert!(out.audit().is_lifted(), "should realign, not drop");
         assert!(out.audit().flags.contains(&ReasonCode::RealignedAnchor));
         assert_eq!(out.pos(), 6); // 0-based 5 -> 1-based POS 6
+        assert_eq!(out.ref_allele().resolve(&[]), b"AT");
+    }
+
+    #[test]
+    fn test_chain_gap_realign_disambiguates_repeated_ref() {
+        // REF="AT" recurs in the target window (index 2 and index 6). The chain
+        // predicts the anchor near index 2, so realignment must place it there.
+        // The old global-uniqueness rule wrongly rejected this as ambiguous.
+        let record = rec(10, b"AT", b"A", b".", b"0/1");
+        let tgt = target(b"GGATCCATGG"); // "AT" at index 2 and index 6
+        let segs = LiftResult::MultiBlock(vec![
+            TargetInterval {
+                contig: "chrT".to_string(),
+                start: 2,
+                end: 3,
+                strand: Strand::Forward,
+            },
+            TargetInterval {
+                contig: "chrT".to_string(),
+                start: 5,
+                end: 6,
+                strand: Strand::Forward,
+            },
+        ]);
+        let out = audit(record, &segs, &tgt, &AuditConfig::default(), &[]);
+        assert!(
+            out.audit().is_lifted(),
+            "recurring REF must not be rejected"
+        );
+        assert!(out.audit().flags.contains(&ReasonCode::RealignedAnchor));
+        assert_eq!(out.pos(), 3); // 0-based 2 -> 1-based 3 (nearest the predicted anchor)
         assert_eq!(out.ref_allele().resolve(&[]), b"AT");
     }
 
